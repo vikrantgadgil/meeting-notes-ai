@@ -13,7 +13,6 @@ For each document:
 Safe to run repeatedly — skips documents whose file_path already exists.
 """
 
-import json
 import os
 import re
 import sys
@@ -23,6 +22,9 @@ from dotenv import load_dotenv
 from docx import Document
 from google import genai
 import psycopg
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import embedding_core as core
 
 # ── Load .env from project root ──────────────────────────────────────────────
 dotenv_path = Path(__file__).resolve().parents[1] / ".env"
@@ -69,52 +71,6 @@ folder = Path(notes_folder)
 if not folder.exists():
     raise FileNotFoundError(f"NOTES_FOLDER does not exist: {folder}")
 
-# ── Known projects and domains ───────────────────────────────────────────────
-KNOWN_PROJECTS = [
-    "WSTP",
-    "CCaaS",
-    "SPL",
-    "PMO Transformation",
-    "AI Pay Rules",
-    "General",
-]
-
-KNOWN_DOMAINS = [
-    "Workforce / Timekeeping",
-    "Contact Center",
-    "Program Recovery",
-    "PMO / Governance",
-    "Vendor Management",
-    "Testing",
-    "AI / Automation",
-    "Leadership / Stakeholder Management",
-    "Business Case / Financials",
-]
-
-# ── Classification prompt ────────────────────────────────────────────────────
-CLASSIFICATION_SYSTEM_PROMPT = f"""You are a meeting-note classifier. Your job is to analyze a chunk of meeting notes and classify it.
-
-Classify the chunk into the following categories:
-
-1. **project_tags** — Which project(s) does this chunk relate to? Choose from: {', '.join(KNOWN_PROJECTS)}. A chunk may relate to multiple projects. If none clearly match, use "General".
-
-2. **domain_tags** — Which domain(s) does this chunk relate to? Choose from: {', '.join(KNOWN_DOMAINS)}. A chunk may relate to multiple domains.
-
-3. **people_tags** — Names of people mentioned or referenced in this chunk. Extract full names where possible. If no people are mentioned, use an empty list.
-
-4. **topic_tags** — Key topics or subjects discussed in this chunk. Generate 2-5 concise topic labels (e.g., "budget review", "timeline discussion", "risk assessment").
-
-5. **classification_confidence** — A float between 0.0 and 1.0 indicating how confident you are in this classification. Use 0.9+ if the chunk clearly matches specific projects/domains. Use 0.5-0.8 if there are partial matches or ambiguity. Use 0.1-0.4 if the chunk is very generic or unclear.
-
-Rules:
-- Return **strict JSON only** — no markdown fences, no extra text, no code blocks.
-- The JSON must have exactly these keys: project_tags, domain_tags, people_tags, topic_tags, classification_confidence.
-- project_tags and domain_tags must be arrays of strings, each matching one of the known values above.
-- people_tags must be an array of strings (can be empty).
-- topic_tags must be an array of 2-5 strings.
-- classification_confidence must be a float.
-- If unclear, use low confidence."""
-
 # ── Helper: extract date from filename ───────────────────────────────────────
 def extract_date(filename: str) -> str | None:
     m = re.search(r"(\d{4})_(\d{2})_(\d{2})", filename)
@@ -124,151 +80,6 @@ def extract_date(filename: str) -> str | None:
     if m:
         return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
     return None
-
-# ── Helper: chunk text into ~800 words with ~100-word overlap ────────────────
-def chunk_text(text: str, chunk_size: int = 800, overlap: int = 100) -> list[str]:
-    words = text.split()
-    chunks: list[str] = []
-    start = 0
-    while start < len(words):
-        end = min(start + chunk_size, len(words))
-        chunks.append(" ".join(words[start:end]))
-        start += chunk_size - overlap
-        if start >= len(words):
-            break
-    return chunks
-
-# ── Helper: generate embedding via Gemini ────────────────────────────────────
-def generate_embedding(client: genai.Client, text: str) -> list[float]:
-    response = client.models.embed_content(
-        model="gemini-embedding-2",
-        contents=text,
-    )
-    return response.embeddings[0].values
-
-# ── Helper: extract JSON from text that may have markdown fences ─────────────
-def extract_json(text: str) -> str | None:
-    """
-    Extract a JSON substring from text that may be wrapped in markdown fences.
-
-    Strips ```json, ```, and other fence variants, then finds the first '{'
-    and last '}' and returns only that substring.
-    Returns None if no JSON-like content found.
-    """
-    if not text:
-        return None
-
-    # Strip markdown code fences — handle any leading whitespace
-    lines = text.splitlines()
-    cleaned_lines = []
-    in_fence = False
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            # Only keep lines that are inside a code fence
-            cleaned_lines.append(line)
-    text = "\n".join(cleaned_lines).strip()
-
-    # If no fences were found, use the original text
-    if not text:
-        text = "\n".join(lines).strip()
-
-    # Find the first '{' and last '}'
-    start = text.find("{")
-    end = text.rfind("}")
-    if start == -1 or end == -1 or end <= start:
-        return None
-
-    return text[start:end + 1]
-
-# ── Helper: classify a single chunk via Gemini ───────────────────────────────
-def classify_chunk(client: genai.Client, chunk_text: str, model: str) -> tuple[dict | None, str | None]:
-    """
-    Send chunk_text to Gemini and return (classification_dict, raw_text).
-
-    On any failure (empty response, parse error, validation error),
-    returns (None, raw_text). Never raises an exception.
-    """
-    user_prompt = f"Classify the following meeting note chunk:\n\n{chunk_text}"
-
-    try:
-        response = client.models.generate_content(
-            model=model,
-            contents=[
-                {"role": "user", "parts": [{"text": CLASSIFICATION_SYSTEM_PROMPT + "\n\n" + user_prompt}]}
-            ],
-        )
-    except Exception as e:
-        print(f"  ERROR: Gemini API call failed: {e}")
-        return None, None
-
-    raw_text = response.text.strip()
-
-    if not raw_text:
-        print("  ERROR: EMPTY RESPONSE from Gemini")
-        return None, raw_text
-
-    # Extract JSON from potentially fenced text
-    json_str = extract_json(raw_text)
-    if json_str is None:
-        print(f"  ERROR: No JSON object found in response (first 200 chars: {raw_text[:200]})")
-        return None, raw_text
-
-    # Parse JSON
-    try:
-        classification = json.loads(json_str)
-    except json.JSONDecodeError as e:
-        print(f"  ERROR: Could not parse Gemini response as JSON: {e}")
-        print(f"  RAW RESPONSE (first 1000 chars): {raw_text[:1000]}")
-        return None, raw_text
-
-    # Validate required keys
-    required_keys = ["project_tags", "domain_tags", "people_tags", "topic_tags", "classification_confidence"]
-    missing = [k for k in required_keys if k not in classification]
-    if missing:
-        print(f"  ERROR: Missing keys in Gemini response: {missing}")
-        print(f"  RAW RESPONSE (first 1000 chars): {raw_text[:1000]}")
-        return None, raw_text
-
-    return classification, raw_text
-
-# ── Database setup ───────────────────────────────────────────────────────────
-def ensure_tables(conn):
-    """Create documents and chunks tables if they don't exist."""
-    with conn.cursor() as cur:
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS documents (
-                id BIGSERIAL PRIMARY KEY,
-                filename TEXT NOT NULL,
-                file_path TEXT NOT NULL UNIQUE,
-                meeting_date DATE,
-                title TEXT NOT NULL,
-                raw_text TEXT NOT NULL,
-                created_at TIMESTAMPTZ DEFAULT NOW()
-            );
-        """)
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS chunks (
-                id BIGSERIAL PRIMARY KEY,
-                document_id BIGINT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-                chunk_index INT NOT NULL,
-                chunk_text TEXT NOT NULL,
-                embedding vector(3072),
-                project_tags TEXT[] DEFAULT '{}',
-                domain_tags TEXT[] DEFAULT '{}',
-                people_tags TEXT[] DEFAULT '{}',
-                topic_tags TEXT[] DEFAULT '{}',
-                classification_confidence DOUBLE PRECISION DEFAULT 0.0,
-                created_at TIMESTAMPTZ DEFAULT NOW()
-            );
-        """)
-        cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_chunks_document_id ON chunks(document_id);
-        """)
-    conn.commit()
 
 # ── Main ─────────────────────────────────────────────────────────────────────
 def main():
@@ -328,10 +139,16 @@ def main():
     already_ingested = 0
     newly_ingested = 0
     errors = 0
+    notesops_universe_id: str | None = None
 
     try:
-        ensure_tables(conn)
+        core.ensure_tables(conn)
         print("Database tables ready.\n")
+
+        # Resolve the NotesOps universe id — every row this script writes is
+        # scoped to it, since this script only ever ingests into NotesOps.
+        notesops_universe_id = core.get_universe_id_by_name(conn, "NotesOps")
+        print(f"Universe: NotesOps ({notesops_universe_id})\n")
 
         # Initialize Gemini client
         client = genai.Client(api_key=api_key)
@@ -375,96 +192,27 @@ def main():
             # Extract date
             date_str = extract_date(filepath.stem)
 
-            # Insert document
+            # Embed, classify, and store via the shared pipeline
             try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        INSERT INTO documents (filename, file_path, meeting_date, title, raw_text)
-                        VALUES (%s, %s, %s, %s, %s)
-                        RETURNING id
-                        """,
-                        (filepath.name, file_path_str, date_str, title, text),
-                    )
-                    doc_id = cur.fetchone()[0]
-                conn.commit()
-                print(f"  Inserted document (id={doc_id})")
+                result = core.embed_and_store_text(
+                    conn,
+                    client,
+                    text=text,
+                    title=title,
+                    universe_id=notesops_universe_id,
+                    meeting_date=date_str,
+                    filename=filepath.name,
+                    file_path=file_path_str,
+                    classifier_model=classifier_model,
+                )
             except Exception as e:
                 errors += 1
                 print(f"  ERROR inserting document: {e}")
                 continue
 
-            # Chunk text
-            chunks = chunk_text(text)
-            print(f"  Chunks: {len(chunks)}")
-
-            # Generate embedding and classify each chunk
-            chunk_errors = 0
-            for ci, chunk in enumerate(chunks):
-                # Generate embedding
-                try:
-                    embedding = generate_embedding(client, chunk)
-                except Exception as e:
-                    chunk_errors += 1
-                    print(f"  ERROR generating embedding for chunk {ci}: {e}")
-                    continue
-
-                # Classify chunk via Gemini
-                classification, raw_text = classify_chunk(client, chunk, classifier_model)
-
-                if classification is None:
-                    # classify_chunk already printed the error details; fall back to
-                    # default tags so the chunk is still embedded and searchable.
-                    print(f"  WARNING: chunk {ci} — classification failed, inserting with default tags")
-                    classification = {
-                        "project_tags": ["General"],
-                        "domain_tags": [],
-                        "people_tags": [],
-                        "topic_tags": ["unclassified"],
-                        "classification_confidence": 0.0,
-                    }
-
-                # Insert chunk with tags
-                try:
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            """
-                            INSERT INTO chunks
-                                (document_id, chunk_index, chunk_text, embedding,
-                                 project_tags, domain_tags, people_tags, topic_tags,
-                                 classification_confidence)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                            """,
-                            (
-                                doc_id,
-                                ci,
-                                chunk,
-                                embedding,
-                                classification["project_tags"],
-                                classification["domain_tags"],
-                                classification["people_tags"],
-                                classification["topic_tags"],
-                                classification["classification_confidence"],
-                            ),
-                        )
-                    conn.commit()
-                except Exception as e:
-                    chunk_errors += 1
-                    print(f"  ERROR inserting chunk {ci}: {e}")
-                    continue
-
-                # Print progress
-                word_count = len(chunk.split())
-                print(f"  Chunk {ci}: {word_count} words, embedding length={len(embedding)}, "
-                      f"project={classification['project_tags']}, "
-                      f"domain={classification['domain_tags']}")
-
-                # Small delay to avoid rate limiting on classification
-                time.sleep(0.5)
-
-            if chunk_errors:
-                errors += chunk_errors
-                print(f"  WARNING: {chunk_errors} chunk(s) had errors")
+            if result["chunk_errors"]:
+                errors += result["chunk_errors"]
+                print(f"  WARNING: {result['chunk_errors']} chunk(s) had errors")
             else:
                 newly_ingested += 1
 
@@ -482,30 +230,27 @@ def main():
 
     finally:
         conn.close()
-        try:
-            log_conn = psycopg.connect(database_url)
-            with log_conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO embedding_runs
-                        (run_at, folders_scanned, files_found, files_embedded,
-                         files_skipped, files_failed, duration_seconds, error_details)
-                    VALUES (NOW(), %s, %s, %s, %s, %s, %s, NULL)
-                    """,
-                    (
-                        [str(folder_1), str(folder_2)],
-                        total_found,
-                        newly_ingested,
-                        already_ingested,
-                        errors,
-                        round(time.time() - start_time, 2),
-                    ),
-                )
-            log_conn.commit()
-            log_conn.close()
-            print("embedding_runs: run logged.")
-        except Exception as _log_exc:
-            print(f"WARNING: Could not log to embedding_runs: {_log_exc}")
+        if notesops_universe_id is None:
+            print("WARNING: Could not log to embedding_runs: NotesOps universe id was not resolved.")
+        else:
+            try:
+                log_conn = psycopg.connect(database_url)
+                try:
+                    core.log_embedding_run(
+                        log_conn,
+                        universe_id=notesops_universe_id,
+                        folders_scanned=[str(folder_1), str(folder_2)],
+                        files_found=total_found,
+                        files_embedded=newly_ingested,
+                        files_skipped=already_ingested,
+                        files_failed=errors,
+                        duration_seconds=round(time.time() - start_time, 2),
+                    )
+                    print("embedding_runs: run logged.")
+                finally:
+                    log_conn.close()
+            except Exception as _log_exc:
+                print(f"WARNING: Could not log to embedding_runs: {_log_exc}")
 
 if __name__ == "__main__":
     main()
