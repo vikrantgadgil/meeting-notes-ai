@@ -11,12 +11,37 @@ import json
 import re
 import sys
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any
 
 from google import genai
 from psycopg.types.json import Json
+
+def sanitize_text(text: str) -> str:
+    """
+    Normalize Word/rich-text typographic characters to plain ASCII
+    equivalents, and strip any remaining characters that can't survive
+    a UTF-8 encode (e.g. lone surrogates from mangled clipboard copies).
+    Must run before any encode/DB-write/embedding call.
+    """
+    replacements = {
+        '\u2018': "'", '\u2019': "'",      # curly single quotes
+        '\u201c': '"', '\u201d': '"',      # curly double quotes
+        '\u2013': '-', '\u2014': '-',      # en dash, em dash
+        '\u2022': '-',                     # bullet
+        '\u00a0': ' ',                     # non-breaking space
+        '\u2026': '...',                   # ellipsis
+    }
+    for bad, good in replacements.items():
+        text = text.replace(bad, good)
+
+    # Belt-and-suspenders: drop anything that still can't round-trip
+    # through UTF-8 (catches lone surrogates and other garbage).
+    text = text.encode('utf-8', errors='ignore').decode('utf-8')
+
+    return text
 
 # ── env helpers ───────────────────────────────────────────────────────────────
 def read_env_raw(dotenv_path: Path, key: str) -> str | None:
@@ -320,6 +345,8 @@ def embed_and_store_text(
     classification/insert failures are caught and counted in the returned
     `chunk_errors`, matching the original ingest script's behavior.
     """
+    text = sanitize_text(text)
+
     if not text.strip():
         raise ValueError("text is empty")
 
